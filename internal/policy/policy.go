@@ -698,20 +698,27 @@ func (s *State) Verify(ctx context.Context) error {
 
 	// Check controller root metadata
 	if len(s.ControllerMetadata) != 0 {
+		policyCommitInfo, err := s.repository.GetCommitInfo(s.loadedEntry.GetTargetID())
+		if err != nil {
+			return err
+		}
+
+		// Verify direct and transitive controllers, discovering transitive
+		// controllers in the same order as propagation
 		controllerRepositories := rootMetadata.GetControllerRepositories()
-		for _, controllerRepositoryDetail := range controllerRepositories {
+		seenControllerRepositoryLocations := set.NewSet[string]()
+
+		for len(controllerRepositories) != 0 {
+			controllerRepositoryDetail := controllerRepositories[0]
+			controllerRepositories = controllerRepositories[1:]
+
+			if seenControllerRepositoryLocations.Has(controllerRepositoryDetail.GetLocation()) {
+				continue
+			}
+			seenControllerRepositoryLocations.Add(controllerRepositoryDetail.GetLocation())
+
 			controllerName := controllerRepositoryDetail.GetName()
-
-			tmpDir, err := os.MkdirTemp("", fmt.Sprintf("gittuf-controller-%s-", controllerName))
-			if err != nil {
-				return fmt.Errorf("unable to clone controller repository: %w", err)
-			}
-			defer os.RemoveAll(tmpDir) //nolint:errcheck
-
-			controllerRepository, err := gitinterface.CloneAndFetchRepository(controllerRepositoryDetail.GetLocation(), tmpDir, "", []string{PolicyRef, rsl.Ref}, true)
-			if err != nil {
-				return fmt.Errorf("unable to clone controller repository: %w", err)
-			}
+			controllerMetadataName := fmt.Sprintf("%s-%s", controllerName, base64.URLEncoding.EncodeToString([]byte(controllerRepositoryDetail.GetLocation())))
 
 			// We need to LoadState() the state from which the root is derived
 			// For that, we need to know when it was propagated into this repository
@@ -727,10 +734,25 @@ func (s *State) Verify(ctx context.Context) error {
 				// find propagation entry in local repo
 				propagationEntry, _, err := rsl.GetLatestReferenceUpdaterEntry(s.repository, rsl.BeforeEntryID(s.loadedEntry.GetID()), rsl.IsPropagationEntryForRepository(controllerRepositoryDetail.GetLocation()), rsl.ForReference(PolicyRef))
 				if err != nil {
+					if _, hasCopy := s.ControllerMetadata[controllerMetadataName]; errors.Is(err, rsl.ErrRSLEntryNotFound) && !hasCopy {
+						// This controller has not been propagated yet
+						continue
+					}
 					return fmt.Errorf("%w, unable to verify controller repository: %w", ErrControllerMetadataNotVerified, err)
 				}
 				// We know propagationEntry is of this type because of the rsl.IsPropagationEntryForReference opt
 				upstreamEntryID = propagationEntry.(*rsl.PropagationEntry).UpstreamEntryID
+			}
+
+			tmpDir, err := os.MkdirTemp("", fmt.Sprintf("gittuf-controller-%s-", controllerName))
+			if err != nil {
+				return fmt.Errorf("unable to clone controller repository: %w", err)
+			}
+			defer os.RemoveAll(tmpDir) //nolint:errcheck
+
+			controllerRepository, err := gitinterface.CloneAndFetchRepository(controllerRepositoryDetail.GetLocation(), tmpDir, "", []string{PolicyRef, rsl.Ref}, true)
+			if err != nil {
+				return fmt.Errorf("unable to clone controller repository: %w", err)
 			}
 
 			upstreamEntry, err := rsl.GetEntry(controllerRepository, upstreamEntryID)
@@ -754,12 +776,7 @@ func (s *State) Verify(ctx context.Context) error {
 			}
 
 			// Get the propagated controller metadata tree in this repository
-			policyCommitInfo, err := s.repository.GetCommitInfo(s.loadedEntry.GetTargetID())
-			if err != nil {
-				return err
-			}
-			encodedLocation := base64.URLEncoding.EncodeToString([]byte(controllerRepositoryDetail.GetLocation()))
-			controllerPath := fmt.Sprintf("%s/%s-%s", tuf.GittufControllerPrefix, controllerName, encodedLocation)
+			controllerPath := fmt.Sprintf("%s/%s", tuf.GittufControllerPrefix, controllerMetadataName)
 			propagatedTreeID, err := s.repository.GetPathIDInTree(policyCommitInfo.TreeID, controllerPath)
 			if err != nil {
 				return err
@@ -769,6 +786,13 @@ func (s *State) Verify(ctx context.Context) error {
 			if !propagatedTreeID.Equal(upstreamMetadataTreeID) {
 				return fmt.Errorf("%w, propagated metadata for controller '%s' does not match upstream entry '%s'", ErrControllerMetadataNotVerified, controllerName, upstreamEntryID.String())
 			}
+
+			// Add the controllers declared in the verified controller metadata
+			controllerRootMetadata, err := s.GetControllerRootMetadata(controllerMetadataName)
+			if err != nil {
+				return err
+			}
+			controllerRepositories = append(controllerRootMetadata.GetControllerRepositories(), controllerRepositories...)
 		}
 	}
 

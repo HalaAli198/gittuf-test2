@@ -883,6 +883,100 @@ func TestStateVerify(t *testing.T) {
 		err = state.Verify(testCtx)
 		assert.ErrorIs(t, err, ErrControllerMetadataNotVerified)
 	})
+
+	t.Run("unsuccessful verification with multiple repositories due to modified propagated transitive controller metadata", func(t *testing.T) {
+		signer := setupSSHKeysForSigning(t, rootKeyBytes, rootPubKeyBytes)
+		principals := []tuf.Principal{tufv01.NewKeyFromSSLibKey(signer.MetadataKey())}
+
+		applyRoot := func(state *State, rootMetadata tuf.RootMetadata, repository *gitinterface.Repository) {
+			t.Helper()
+
+			rootEnv, err := dsse.CreateEnvelope(rootMetadata)
+			require.Nil(t, err)
+			rootEnv, err = dsse.SignEnvelope(testCtx, rootEnv, signer)
+			require.Nil(t, err)
+			state.Metadata.RootEnvelope = rootEnv
+			err = state.preprocess()
+			require.Nil(t, err)
+			err = state.Commit(repository, "Initial policy\n", true, false)
+			require.Nil(t, err)
+			err = Apply(testCtx, repository, false)
+			require.Nil(t, err)
+		}
+
+		// controller1 declares a global rule
+		controller1RepositoryLocation := t.TempDir()
+		controller1Repository := gitinterface.CreateTestGitRepository(t, controller1RepositoryLocation, true)
+		controller1State := createTestStateWithGlobalConstraintThreshold(t)
+		controller1State.repository = controller1Repository
+		controller1RootMetadata, err := controller1State.GetRootMetadata(false)
+		require.Nil(t, err)
+		err = controller1RootMetadata.EnableController()
+		require.Nil(t, err)
+		applyRoot(controller1State, controller1RootMetadata, controller1Repository)
+
+		// controller2 declares controller1
+		controller2RepositoryLocation := t.TempDir()
+		controller2Repository := gitinterface.CreateTestGitRepository(t, controller2RepositoryLocation, true)
+		controller2State := createTestStateWithOnlyRoot(t)
+		controller2State.repository = controller2Repository
+		controller2RootMetadata, err := controller2State.GetRootMetadata(false)
+		require.Nil(t, err)
+		err = controller2RootMetadata.EnableController()
+		require.Nil(t, err)
+		err = controller2RootMetadata.AddControllerRepository("controller1", controller1RepositoryLocation, principals)
+		require.Nil(t, err)
+		applyRoot(controller2State, controller2RootMetadata, controller2Repository)
+
+		// network declares only controller2
+		networkRepositoryLocation := t.TempDir()
+		networkRepository := gitinterface.CreateTestGitRepository(t, networkRepositoryLocation, false)
+		networkState := createTestStateWithOnlyRoot(t)
+		networkState.repository = networkRepository
+		networkRootMetadata, err := networkState.GetRootMetadata(false)
+		require.Nil(t, err)
+		err = networkRootMetadata.AddControllerRepository("controller2", controller2RepositoryLocation, principals)
+		require.Nil(t, err)
+		applyRoot(networkState, networkRootMetadata, networkRepository)
+
+		// Propagate controller2 and then controller1 into network
+		upstreamRepositories := map[string]*gitinterface.Repository{
+			controller1RepositoryLocation: controller1Repository,
+			controller2RepositoryLocation: controller2Repository,
+		}
+		for _, directive := range getPropagationDirectivesForNetworkRepository(t, networkRootMetadata) {
+			err = propagation.PropagateChangesFromUpstreamRepository(networkRepository, upstreamRepositories[directive.GetUpstreamRepository()], []tuf.PropagationDirective{directive}, false)
+			require.Nil(t, err)
+		}
+
+		// Every policy state in network, including the one where only
+		// controller2 is propagated, must verify
+		state, err := LoadCurrentState(testCtx, networkRepository, PolicyRef)
+		require.Nil(t, err)
+		require.Len(t, state.ControllerMetadata, 2)
+
+		// Replace network's copy of controller1's root with a root that has no
+		// global rules, and record the modified policy directly in the RSL
+		controller1MetadataName := fmt.Sprintf("controller1-%s", base64.URLEncoding.EncodeToString([]byte(controller1RepositoryLocation)))
+		require.NotNil(t, state.ControllerMetadata[controller1MetadataName])
+		state.ControllerMetadata[controller1MetadataName].RootEnvelope = createTestStateWithOnlyRoot(t).Metadata.RootEnvelope
+		err = state.Commit(networkRepository, "Modify controller metadata\n", false, false)
+		require.Nil(t, err)
+		modifiedPolicyID, err := networkRepository.GetReference(PolicyStagingRef)
+		require.Nil(t, err)
+		err = networkRepository.SetReference(PolicyRef, modifiedPolicyID)
+		require.Nil(t, err)
+		err = rsl.NewReferenceEntry(PolicyRef, modifiedPolicyID).Commit(networkRepository, false)
+		require.Nil(t, err)
+
+		latestEntry, err := rsl.GetLatestEntry(networkRepository)
+		require.Nil(t, err)
+		state, err = loadStateForEntry(networkRepository, latestEntry.(rsl.ReferenceUpdaterEntry))
+		require.Nil(t, err)
+
+		err = state.Verify(testCtx)
+		assert.ErrorIs(t, err, ErrControllerMetadataNotVerified)
+	})
 }
 
 func TestStateCommit(t *testing.T) {

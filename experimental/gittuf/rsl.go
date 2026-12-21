@@ -862,6 +862,7 @@ func (r *Repository) PropagateChangesFromUpstreamRepositories(ctx context.Contex
 
 	controllerRepositories := rootMetadata.GetControllerRepositories()
 	seenControllerRepositoryLocations := set.NewSet[string]()
+	upstreamRepositoryLocations := []string{}
 	for len(controllerRepositories) != 0 {
 		controllerRepository := controllerRepositories[0]
 		controllerRepositories = controllerRepositories[1:]
@@ -871,6 +872,7 @@ func (r *Repository) PropagateChangesFromUpstreamRepositories(ctx context.Contex
 		}
 
 		seenControllerRepositoryLocations.Add(controllerRepository.GetLocation())
+		upstreamRepositoryLocations = append(upstreamRepositoryLocations, controllerRepository.GetLocation())
 
 		if _, has := upstreamRepositoryDirectivesMapping[controllerRepository.GetLocation()]; !has {
 			upstreamRepositoryDirectivesMapping[controllerRepository.GetLocation()] = []tuf.PropagationDirective{}
@@ -930,7 +932,16 @@ func (r *Repository) PropagateChangesFromUpstreamRepositories(ctx context.Contex
 		controllerRepositories = upstreamControllerRepositories
 	}
 
-	for upstreamRepositoryURL, directives := range upstreamRepositoryDirectivesMapping {
+	// Propagate controllers before the controllers they declare, followed by
+	// other upstream repositories
+	for upstreamRepositoryURL := range upstreamRepositoryDirectivesMapping {
+		if !seenControllerRepositoryLocations.Has(upstreamRepositoryURL) {
+			upstreamRepositoryLocations = append(upstreamRepositoryLocations, upstreamRepositoryURL)
+		}
+	}
+
+	for _, upstreamRepositoryURL := range upstreamRepositoryLocations {
+		directives := upstreamRepositoryDirectivesMapping[upstreamRepositoryURL]
 		slog.Debug("Propagating changes from upstream repository", "repositoryLocation", upstreamRepositoryURL)
 		upstreamRepositoryLocation, err := os.MkdirTemp("", "gittuf-propagate-upstream")
 		if err != nil {
